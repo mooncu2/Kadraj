@@ -97,59 +97,159 @@ pub struct Spot {
     pub name: String,
     pub at: Point,
 }
+/// A number for one overlay that no other overlay has until the app ends.
+fn fresh_id() -> u32 {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+/// What every overlay has, whether it is a text or an image.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Place {
+    /// Not saved. Positions in the list change when an overlay is removed, this does not.
+    #[serde(skip)]
+    pub id: u32,
+    pub on: bool,
+    pub x: f32,
+    pub y: f32,
+    pub opacity: f32,
+    /// Left and right swapped.
+    pub flip_x: bool,
+    /// Top and bottom swapped.
+    pub flip_y: bool,
+}
+impl Default for Place {
+    fn default() -> Self {
+        Self {
+            id: fresh_id(),
+            on: false,
+            x: 0.5,
+            y: 0.5,
+            opacity: 1.,
+            flip_x: false,
+            flip_y: false,
+        }
+    }
+}
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TextOverlay {
-    pub on: bool,
+    #[serde(flatten)]
+    pub at: Place,
     pub text: String,
-    pub x: f32,
-    pub y: f32,
     pub size: u32,
     pub color: [u8; 3],
     pub bg: bool,
-    pub opacity: f32,
 }
 impl Default for TextOverlay {
     fn default() -> Self {
         Self {
-            on: false,
+            at: Place {
+                x: 0.04,
+                y: 0.94,
+                ..Default::default()
+            },
             text: String::new(),
-            x: 0.04,
-            y: 0.94,
             size: 36,
             color: [255, 255, 255],
             bg: true,
-            opacity: 1.,
         }
     }
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ImageOverlay {
-    pub on: bool,
+    #[serde(flatten)]
+    pub at: Place,
     pub path: String,
-    pub x: f32,
-    pub y: f32,
     pub scale: f32,
-    pub opacity: f32,
 }
 impl Default for ImageOverlay {
     fn default() -> Self {
         Self {
-            on: false,
+            at: Place {
+                x: 0.96,
+                y: 0.05,
+                ..Default::default()
+            },
             path: String::new(),
-            x: 0.96,
-            y: 0.05,
             scale: 0.2,
-            opacity: 1.,
         }
     }
 }
+/// Images are drawn first and texts over them. Later ones cover earlier ones.
 #[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
-#[serde(default)]
+#[serde(from = "OverlayFile")]
 pub struct Overlay {
-    pub text: TextOverlay,
-    pub image: ImageOverlay,
+    pub texts: Vec<TextOverlay>,
+    pub images: Vec<ImageOverlay>,
+}
+/// Version 1.0.0 saved a single `text` and a single `image`.
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct OverlayFile {
+    texts: Vec<TextOverlay>,
+    images: Vec<ImageOverlay>,
+    text: Option<TextOverlay>,
+    image: Option<ImageOverlay>,
+}
+impl From<OverlayFile> for Overlay {
+    fn from(f: OverlayFile) -> Self {
+        let text = f.text.filter(|t| !t.text.trim().is_empty());
+        let image = f.image.filter(|i| !i.path.trim().is_empty());
+        Self {
+            texts: text.into_iter().chain(f.texts).collect(),
+            images: image.into_iter().chain(f.images).collect(),
+        }
+    }
+}
+impl Overlay {
+    pub fn place(&self, id: u32) -> Option<&Place> {
+        let mut all = self.images.iter().map(|i| &i.at).chain(self.texts.iter().map(|t| &t.at));
+        all.find(|p| p.id == id)
+    }
+    pub fn place_mut(&mut self, id: u32) -> Option<&mut Place> {
+        let images = self.images.iter_mut().map(|i| &mut i.at);
+        images.chain(self.texts.iter_mut().map(|t| &mut t.at)).find(|p| p.id == id)
+    }
+    /// The width share of an image, or the letter height of a text.
+    pub fn size(&self, id: u32) -> Option<f32> {
+        let image = self.images.iter().find(|i| i.at.id == id).map(|i| i.scale);
+        image.or_else(|| Some(self.texts.iter().find(|t| t.at.id == id)?.size as f32))
+    }
+    /// Sets the size within its limits and returns what it has become.
+    pub fn resize(&mut self, id: u32, size: f32) -> Option<f32> {
+        if let Some(i) = self.images.iter_mut().find(|i| i.at.id == id) {
+            i.scale = size.clamp(0.06, 0.85);
+            return Some(i.scale);
+        }
+        let t = self.texts.iter_mut().find(|t| t.at.id == id)?;
+        t.size = size.round().clamp(16., 96.) as u32;
+        Some(t.size as f32)
+    }
+    /// Adds an empty text a little above the previous one.
+    pub fn add_text(&mut self) -> u32 {
+        let mut t = TextOverlay::default();
+        t.at.on = true;
+        t.at.y -= 0.14 * (self.texts.len() % 6) as f32;
+        self.texts.push(t);
+        self.texts.last().unwrap().at.id
+    }
+    /// Adds an image a little below the previous one.
+    pub fn add_image(&mut self, path: String) -> u32 {
+        let mut i = ImageOverlay {
+            path,
+            ..Default::default()
+        };
+        i.at.on = true;
+        i.at.y += 0.24 * (self.images.len() % 4) as f32;
+        self.images.push(i);
+        self.images.last().unwrap().at.id
+    }
+    pub fn remove(&mut self, id: u32) {
+        self.texts.retain(|t| t.at.id != id);
+        self.images.retain(|i| i.at.id != id);
+    }
 }
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -263,8 +363,7 @@ pub struct Desk {
     /// The camera could not be switched off.
     pub failed: bool,
     /// Rasterized text and image overlays shared between preview and NV12 output.
-    pub stamp_text: Option<Arc<stamp::Layer>>,
-    pub stamp_image: Option<Arc<stamp::Layer>>,
+    pub stamps: stamp::Stamps,
 }
 impl State {
     pub fn notify(&mut self, t: impl Into<String>) {
@@ -448,6 +547,51 @@ mod tests {
         assert_eq!(s.desk.active, Some(5));
         s.next_shot();
         assert_eq!(s.desk.active, Some(2));
+    }
+    #[test]
+    fn overlays_from_the_first_version() {
+        let old = br#"{"overlay":{"text":{"on":true,"text":"Merhaba","x":0.1,"y":0.2,"size":40,
+            "color":[1,2,3],"bg":false,"opacity":0.5},"image":{"on":false,"path":"C:\\a.png",
+            "x":0.3,"y":0.4,"scale":0.25,"opacity":0.75}}}"#;
+        let mut lib: Library = serde_json::from_slice(old).unwrap();
+        let ov = &mut lib.overlay;
+        assert_eq!((ov.texts.len(), ov.images.len()), (1, 1));
+        let (t, i) = (&ov.texts[0], &ov.images[0]);
+        assert_eq!((t.text.as_str(), t.size, t.color, t.bg), ("Merhaba", 40, [1, 2, 3], false));
+        assert_eq!((t.at.on, t.at.x, t.at.y, t.at.opacity), (true, 0.1, 0.2, 0.5));
+        assert_eq!((i.path.as_str(), i.scale), ("C:\\a.png", 0.25));
+        assert_eq!((i.at.on, i.at.x, i.at.y, i.at.opacity), (false, 0.3, 0.4, 0.75));
+        assert!(!t.at.flip_x && !t.at.flip_y && t.at.id != i.at.id);
+
+        // Several overlays and their mirroring survive a restart.
+        ov.add_text();
+        let id = ov.add_image("b.png".into());
+        ov.place_mut(id).unwrap().flip_y = true;
+        ov.texts[0].at.flip_x = true;
+        let new: Library = serde_json::from_slice(&serde_json::to_vec(&lib).unwrap()).unwrap();
+        let ov = new.overlay;
+        assert_eq!((ov.texts.len(), ov.images.len()), (2, 2));
+        assert!(ov.texts[0].at.flip_x && !ov.texts[0].at.flip_y);
+        assert!(!ov.images[1].at.flip_x && ov.images[1].at.flip_y);
+        assert_eq!(ov.images[1].path, "b.png");
+
+        // The empty overlays that the first version always saved are not taken over.
+        let old = br#"{"overlay":{"text":{"on":false,"text":""},"image":{"on":false,"path":""}}}"#;
+        let lib: Library = serde_json::from_slice(old).unwrap();
+        assert!(lib.overlay == Overlay::default());
+    }
+    #[test]
+    fn removing_an_overlay_keeps_the_others() {
+        let mut ov = Overlay::default();
+        let ids = [ov.add_text(), ov.add_text(), ov.add_image("a".into()), ov.add_image("b".into())];
+        ov.remove(ids[0]);
+        ov.remove(ids[2]);
+        assert!(ov.place(ids[0]).is_none() && ov.place(ids[2]).is_none());
+        assert_eq!(ov.texts[0].at.id, ids[1]);
+        assert_eq!(ov.images[0].path, "b");
+        assert_eq!(ov.resize(ids[1], 500.), Some(96.));
+        assert_eq!(ov.resize(ids[3], 0.), Some(0.06));
+        assert_eq!((ov.size(ids[1]), ov.size(ids[3])), (Some(96.), Some(0.06)));
     }
     #[test]
     fn flip_twice() {

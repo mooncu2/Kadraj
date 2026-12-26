@@ -28,7 +28,9 @@ Yakınlaştırılmış takipte Kadraj art arda gelen karelerin ne kadar kaydığ
 
 ## Pencere
 
-Sağda üç sekme var: **Kamera** sekmesinde yön, takip, konumlar, gece modu ve kamerayı kapatma; **Katman** sekmesinde kamera üstüne yazı ve fotoğraf/logo ekleme (önizleme, sanal kamera, fotoğraf ve video kaydına yansır); geri kalan her şey **Ayarlar** sekmesindedir. Önizlemenin üst çubuğundaki `− / %100 / +` düğmeleriyle önizleme boyutunu küçültüp büyütebilir, **Önizlemeyi kapat** düğmesiyle (veya kısayolla) tek tıkla kapatabilirsin. Pencere büyütüldüğünde alttaki zoom ve preset çubukları ekrandan taşmaz. Hesabı veya IP adresini değiştirmek için **Ayarlar > Hesap** bölümünü kullan.
+Sağda üç sekme var: **Kamera** sekmesinde yön, takip, konumlar, gece modu ve kamerayı kapatma; **Katman** sekmesinde kamera üstüne istediğin kadar yazı ve fotoğraf/logo ekleme (önizleme, sanal kamera, fotoğraf ve video kaydına yansır); geri kalan her şey **Ayarlar** sekmesindedir. Önizlemenin üst çubuğundaki `− / %100 / +` düğmeleriyle önizleme boyutunu küçültüp büyütebilir, **Önizlemeyi kapat** düğmesiyle (veya kısayolla) tek tıkla kapatabilirsin. Pencere büyütüldüğünde alttaki zoom ve preset çubukları ekrandan taşmaz. Hesabı veya IP adresini değiştirmek için **Ayarlar > Hesap** bölümünü kullan.
+
+**Katman** sekmesinde **+ Yazı ekle** ve **+ Ekle** düğmeleri her basışta yeni bir katman ekler. Fotoğraf seçerken birden fazla dosya işaretleyebilir ya da dosyaları pencereye birlikte sürükleyebilirsin. Listede bir katmanın adına tıklayınca ayarları açılır, **Sil** onu kaldırır. **Yatay aynala** sağ ile solu, **Dikey aynala** üst ile altı değiştirir. Aynısını önizlemede de yapabilirsin: katmanı köşesinden tut ve karşı kenarın ötesine çek. Yana çekersen yatay, yukarı veya aşağı çekersen dikey aynalanır.
 
 ## Saatin yanındaki simge
 

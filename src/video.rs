@@ -578,7 +578,7 @@ fn render(shared: Shared, ctx: egui::Context, frames: std::sync::mpsc::Receiver<
                 s.desk.lib.overlay.clone(),
             )
         };
-        let (stamps_changed, stamp_text, stamp_image) = stamps.sync(&overlay_cfg);
+        let (stamps_changed, layers) = stamps.sync(&overlay_cfg);
         let overlay_changed = stamps_changed || overlay_cfg != prev_overlay;
         let dt = tick.elapsed().as_secs_f32().min(0.08);
         tick = Instant::now();
@@ -635,7 +635,7 @@ fn render(shared: Shared, ctx: egui::Context, frames: std::sync::mpsc::Receiver<
         if !cast {
             camera = None;
         }
-        let has_stamp = !private && (stamp_image.is_some() || stamp_text.is_some());
+        let has_stamp = !private && !layers.is_empty();
         if cast || photo || record {
             // Sources above the output size are reduced here, after the crop.
             let direct = zoom <= 1. && frame.w == W && !has_stamp;
@@ -646,21 +646,10 @@ fn render(shared: Shared, ctx: egui::Context, frames: std::sync::mpsc::Receiver<
                     crop(&frame, &mut cropped, zoom, view);
                 }
                 if !private {
-                    if let Some(img) = &stamp_image {
-                        img.blend_nv12(
-                            &mut cropped,
-                            overlay_cfg.image.x,
-                            overlay_cfg.image.y,
-                            overlay_cfg.image.opacity,
-                        );
-                    }
-                    if let Some(txt) = &stamp_text {
-                        txt.blend_nv12(
-                            &mut cropped,
-                            overlay_cfg.text.x,
-                            overlay_cfg.text.y,
-                            overlay_cfg.text.opacity,
-                        );
+                    for (id, layer) in &layers {
+                        if let Some(at) = overlay_cfg.place(*id) {
+                            layer.blend_nv12(&mut cropped, at);
+                        }
                     }
                 }
             }
@@ -711,8 +700,7 @@ fn render(shared: Shared, ctx: egui::Context, frames: std::sync::mpsc::Receiver<
         s.center = center;
         s.frame = Some(frame);
         s.desk.display_center = view;
-        s.desk.stamp_text = stamp_text;
-        s.desk.stamp_image = stamp_image;
+        s.desk.stamps = layers;
         if center == dest && zoom == goal {
             s.desk.ease = false;
         }

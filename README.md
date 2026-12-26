@@ -27,6 +27,8 @@ Grab the ready-to-run packages from the [**Releases**](https://github.com/mooncu
   - **Face Tracking (UltraFace):** Low-latency local face tracking.
 - **OBS Virtual Camera Output:** One-click 1280×720 NV12 virtual webcam feed ready for Discord, Zoom, Google Meet, Microsoft Teams, and browsers.
 - **OBS-Style Live Overlays (Text & Photo/Logo):**
+  - Add as many texts and photos as you like. Each one has its own position, size, opacity, and on/off switch.
+  - Mirror any of them horizontally or vertically with a checkbox, or by pulling a corner past the opposite side.
   - Click, drag-to-move (with magnetic center snapping), and resize from all 4 corners directly on the live preview.
   - Zero-lag live opacity adjustment reflected across preview, virtual camera, snapshots, and video recordings.
 - **Smooth Digital Zoom & Presets:** 1×–10× smooth zoom with motion-compensated framing, saved pan/tilt presets, startup & standby positions, and automatic camera power-on/power-off on launch/exit.

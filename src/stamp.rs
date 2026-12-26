@@ -3,6 +3,7 @@
 //! applied at blend/draw time with zero re-decoding, zero GDI work, and zero texture re-uploads.
 use super::*;
 use std::{
+    collections::HashMap,
     os::windows::process::CommandExt,
     path::Path,
     process::{Command, Stdio},
@@ -56,11 +57,12 @@ impl Layer {
         })
     }
 
-    /// Alpha-blends this layer onto a 1280x720 NV12 buffer at normalized `(norm_x, norm_y)` with
-    /// live `opacity` (`0.0..=1.0`). Zero allocations and zero re-decoding.
-    pub fn blend_nv12(&self, dst: &mut [u8], norm_x: f32, norm_y: f32, opacity: f32) {
+    /// Alpha-blends this layer onto a 1280x720 NV12 buffer at its normalized place with live
+    /// opacity (`0.0..=1.0`) and mirroring. Zero allocations and zero re-decoding.
+    pub fn blend_nv12(&self, dst: &mut [u8], at: &studio::Place) {
         assert_eq!(dst.len(), SIZE);
-        let op = (opacity.clamp(0., 1.) * 255.).round() as u32;
+        let (norm_x, norm_y) = (at.x, at.y);
+        let op = (at.opacity.clamp(0., 1.) * 255.).round() as u32;
         if op == 0 {
             return;
         }
@@ -72,13 +74,16 @@ impl Layer {
             return;
         }
         let (dst_y, dst_uv) = dst.split_at_mut(W * H);
+        // Mirroring only changes which source pixel is read.
+        let col = |x: usize| if at.flip_x { self.w - 1 - x } else { x };
+        let row = |y: usize| if at.flip_y { self.h - 1 - y } else { y };
 
         // Luma (Y) plane
         for dy in 0..bh {
-            let s_row = dy * self.w;
+            let s_row = row(dy) * self.w;
             let d_row = (oy + dy) * W + ox;
             for dx in 0..bw {
-                let si = s_row + dx;
+                let si = s_row + col(dx);
                 let base_a = self.a[si] as u32;
                 if base_a == 0 {
                     continue;
@@ -113,7 +118,7 @@ impl Layer {
             let mut px = x0;
             while px < x1 {
                 let sx = px.saturating_sub(ox).min(bw - 1);
-                let si = sy * self.w + sx;
+                let si = row(sy) * self.w + col(sx);
                 let base_a = self.a[si] as u32;
                 if base_a > 0 {
                     let a = if op == 255 {
@@ -243,7 +248,7 @@ impl RawImage {
 /// Renders UTF-8 text into a crisp anti-aliased full-opacity RGBA layer using Windows GDI (`Segoe UI`).
 pub fn render_text(cfg: &studio::TextOverlay) -> Option<Layer> {
     let content = cfg.text.trim();
-    if !cfg.on || content.is_empty() {
+    if !cfg.at.on || content.is_empty() {
         return None;
     }
     let font_px = cfg.size.clamp(16, 96) as i32;
@@ -427,27 +432,45 @@ fn parse_pam_rgba(bytes: &[u8]) -> Option<(usize, usize, Vec<u8>)> {
     Some((w, h, data[..w * h * 4].to_vec()))
 }
 
-/// Opens a native Windows file picker for choosing an overlay image.
-pub fn pick_image() -> Option<String> {
+/// Opens a native Windows file picker for overlay images. `many` allows more than one file.
+pub fn pick_images(many: bool) -> Vec<String> {
     let filter: Vec<u16> = "Resim Dosyaları (*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif)\0*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.gif\0Tüm Dosyalar (*.*)\0*.*\0\0"
         .encode_utf16()
         .collect();
     let title: Vec<u16> = "Kamera üstü fotoğraf seç\0".encode_utf16().collect();
-    let mut buf = vec![0u16; 4096];
+    let mut buf = vec![0u16; 32768];
     let mut ofn: OPENFILENAMEW = unsafe { std::mem::zeroed() };
     ofn.lStructSize = std::mem::size_of::<OPENFILENAMEW>() as u32;
     ofn.lpstrFilter = filter.as_ptr();
     ofn.lpstrFile = buf.as_mut_ptr();
     ofn.nMaxFile = buf.len() as u32;
     ofn.lpstrTitle = title.as_ptr();
-    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
-    let ok = unsafe { GetOpenFileNameW(&mut ofn) != 0 };
-    if !ok {
-        return None;
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    if many {
+        ofn.Flags |= OFN_ALLOWMULTISELECT;
     }
-    let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-    let path = String::from_utf16_lossy(&buf[..len]);
-    (!path.is_empty()).then_some(path)
+    if unsafe { GetOpenFileNameW(&mut ofn) } == 0 {
+        return Vec::new();
+    }
+    picked_paths(&buf)
+}
+/// One file arrives as its full path. Several arrive as the folder followed by the names.
+fn picked_paths(buf: &[u16]) -> Vec<String> {
+    let mut parts = buf
+        .split(|&c| c == 0)
+        .take_while(|p| !p.is_empty())
+        .map(String::from_utf16_lossy);
+    let Some(first) = parts.next() else {
+        return Vec::new();
+    };
+    let names: Vec<String> = parts
+        .map(|n| Path::new(&first).join(n).to_string_lossy().into_owned())
+        .collect();
+    if names.is_empty() {
+        vec![first]
+    } else {
+        names
+    }
 }
 
 #[derive(PartialEq)]
@@ -465,74 +488,96 @@ struct ImageResizeKey {
     scale_q: u16,
 }
 
-/// Caches rasterized layers and decoded source image so moving `(x, y)` or dragging `opacity`
+/// The visible layers by overlay id, from the lowest to the topmost.
+pub type Stamps = Vec<(u32, Arc<Layer>)>;
+
+#[derive(Default)]
+struct TextSlot {
+    key: Option<TextKey>,
+    layer: Option<Arc<Layer>>,
+}
+
+impl TextSlot {
+    fn sync(&mut self, text: &studio::TextOverlay) -> bool {
+        let key = TextKey {
+            on: text.at.on,
+            text: text.text.clone(),
+            size: text.size,
+            color: text.color,
+            bg: text.bg,
+        };
+        if self.key.as_ref() == Some(&key) {
+            return false;
+        }
+        self.layer = render_text(text).map(Arc::new);
+        self.key = Some(key);
+        true
+    }
+}
+
+#[derive(Default)]
+struct ImageSlot {
+    path: String,
+    raw: Option<RawImage>,
+    key: Option<ImageResizeKey>,
+    layer: Option<Arc<Layer>>,
+}
+
+impl ImageSlot {
+    fn sync(&mut self, image: &studio::ImageOverlay) -> bool {
+        // Decode source file with FFmpeg ONLY when `path` actually changes (and image is enabled).
+        let path = image.path.trim();
+        if path.is_empty() {
+            if !self.path.is_empty() {
+                *self = Self::default();
+            }
+        } else if image.at.on && self.path != path {
+            self.raw = RawImage::decode(path);
+            self.path = path.to_owned();
+            self.key = None; // force resize from newly decoded source
+        }
+
+        let key = ImageResizeKey {
+            on: image.at.on,
+            scale_q: (image.scale.clamp(0.06, 0.85) * 200.).round() as u16,
+        };
+        if self.key.as_ref() == Some(&key) {
+            return false;
+        }
+        let raw = self.raw.as_ref().filter(|_| image.at.on);
+        self.layer = raw.and_then(|r| r.resize(image.scale)).map(Arc::new);
+        self.key = Some(key);
+        true
+    }
+}
+
+/// Caches rasterized layers and decoded source images so moving, mirroring or changing opacity
 /// does ZERO re-decoding and ZERO GDI work, and resizing an image does pure-Rust in-memory
-/// scaling without ever respawning FFmpeg.
+/// scaling without ever respawning FFmpeg. Changing one overlay leaves the others untouched.
 #[derive(Default)]
 pub struct Cache {
-    text_key: Option<TextKey>,
-    text_layer: Option<Arc<Layer>>,
-    img_path: String,
-    img_raw: Option<RawImage>,
-    img_key: Option<ImageResizeKey>,
-    img_layer: Option<Arc<Layer>>,
+    texts: HashMap<u32, TextSlot>,
+    images: HashMap<u32, ImageSlot>,
 }
 
 impl Cache {
-    /// Updates cached layers if needed. Returns `(changed, text_layer, img_layer)`.
-    pub fn sync(
-        &mut self,
-        ov: &studio::Overlay,
-    ) -> (bool, Option<Arc<Layer>>, Option<Arc<Layer>>) {
+    /// Updates cached layers if needed. Returns whether one was rebuilt, and the visible layers.
+    pub fn sync(&mut self, ov: &studio::Overlay) -> (bool, Stamps) {
+        self.texts.retain(|id, _| ov.texts.iter().any(|t| t.at.id == *id));
+        self.images.retain(|id, _| ov.images.iter().any(|i| i.at.id == *id));
         let mut changed = false;
-
-        let tk = TextKey {
-            on: ov.text.on,
-            text: ov.text.text.clone(),
-            size: ov.text.size,
-            color: ov.text.color,
-            bg: ov.text.bg,
-        };
-        if self.text_key.as_ref() != Some(&tk) {
-            self.text_layer = render_text(&ov.text).map(Arc::new);
-            self.text_key = Some(tk);
-            changed = true;
+        let mut stamps = Stamps::new();
+        for image in &ov.images {
+            let slot = self.images.entry(image.at.id).or_default();
+            changed |= slot.sync(image);
+            stamps.extend(slot.layer.clone().map(|l| (image.at.id, l)));
         }
-
-        // Decode source file with FFmpeg ONLY when `path` actually changes (and image is enabled).
-        let wanted_path = if ov.image.on {
-            ov.image.path.trim()
-        } else {
-            ""
-        };
-        if !wanted_path.is_empty() && self.img_path != wanted_path {
-            self.img_raw = RawImage::decode(wanted_path);
-            self.img_path = wanted_path.to_owned();
-            self.img_key = None; // force resize from newly decoded source
-        } else if ov.image.path.trim().is_empty() && !self.img_path.is_empty() {
-            self.img_raw = None;
-            self.img_path.clear();
-            self.img_key = None;
+        for text in &ov.texts {
+            let slot = self.texts.entry(text.at.id).or_default();
+            changed |= slot.sync(text);
+            stamps.extend(slot.layer.clone().map(|l| (text.at.id, l)));
         }
-
-        let ik = ImageResizeKey {
-            on: ov.image.on,
-            scale_q: (ov.image.scale.clamp(0.06, 0.85) * 200.).round() as u16,
-        };
-        if self.img_key.as_ref() != Some(&ik) {
-            self.img_layer = if ov.image.on {
-                self.img_raw
-                    .as_ref()
-                    .and_then(|raw| raw.resize(ov.image.scale))
-                    .map(Arc::new)
-            } else {
-                None
-            };
-            self.img_key = Some(ik);
-            changed = true;
-        }
-
-        (changed, self.text_layer.clone(), self.img_layer.clone())
+        (changed, stamps)
     }
 }
 
@@ -543,14 +588,16 @@ mod tests {
     #[test]
     fn renders_turkish_text_and_blends_nv12() {
         let cfg = studio::TextOverlay {
-            on: true,
+            at: studio::Place {
+                on: true,
+                x: 0.05,
+                y: 0.9,
+                ..Default::default()
+            },
             text: "Kadraj · Türkçe ŞĞÜİÖÇ".into(),
-            x: 0.05,
-            y: 0.9,
             size: 36,
             color: [145, 255, 65],
             bg: true,
-            opacity: 1.,
         };
         let layer = render_text(&cfg).expect("GDI text render");
         assert!(layer.w > 100 && layer.h > 30);
@@ -558,14 +605,15 @@ mod tests {
 
         let mut nv12_full = vec![16u8; SIZE];
         nv12_full[W * H..].fill(128);
-        layer.blend_nv12(&mut nv12_full, cfg.x, cfg.y, 1.0);
+        layer.blend_nv12(&mut nv12_full, &cfg.at);
         assert_eq!(nv12_full[0], 16);
         let peak_full = *nv12_full[W * (H - 120)..W * H].iter().max().unwrap();
         assert!(peak_full > 120);
 
         let mut nv12_half = vec![16u8; SIZE];
         nv12_half[W * H..].fill(128);
-        layer.blend_nv12(&mut nv12_half, cfg.x, cfg.y, 0.4);
+        let faint = studio::Place { opacity: 0.4, ..cfg.at };
+        layer.blend_nv12(&mut nv12_half, &faint);
         let peak_half = *nv12_half[W * (H - 120)..W * H].iter().max().unwrap();
         assert!(peak_half > 40 && peak_half < peak_full, "{peak_half} vs {peak_full}");
     }
@@ -594,25 +642,24 @@ mod tests {
 
         let mut cache = Cache::default();
         let mut ov = studio::Overlay::default();
-        ov.image.on = true;
-        ov.image.path = tmp.to_string_lossy().into();
-        ov.image.scale = 0.25;
-        ov.image.opacity = 1.0;
+        ov.add_image(tmp.to_string_lossy().into());
+        ov.images[0].scale = 0.25;
 
         // First sync decodes once via FFmpeg.
-        let (changed, _, layer) = cache.sync(&ov);
+        let (changed, stamps) = cache.sync(&ov);
         assert!(changed);
-        let first_layer = layer.expect("decoded image");
+        let first_layer = stamps.first().expect("decoded image").1.clone();
         let _ = std::fs::remove_file(&tmp);
 
         // Even with the source file deleted from disk, changing opacity 50 times must be instant
         // and reuse the exact same Arc<Layer> (zero FFmpeg calls!).
         let t0 = Instant::now();
         for i in 1..=50 {
-            ov.image.opacity = i as f32 / 50.;
-            let (changed, _, l) = cache.sync(&ov);
+            ov.images[0].at.opacity = i as f32 / 50.;
+            ov.images[0].at.flip_x = i % 2 == 0;
+            let (changed, stamps) = cache.sync(&ov);
             assert!(!changed);
-            assert!(Arc::ptr_eq(&l.unwrap(), &first_layer));
+            assert!(Arc::ptr_eq(&stamps[0].1, &first_layer));
         }
         assert!(t0.elapsed() < ms(5), "opacity sync took {:?}", t0.elapsed());
 
@@ -620,22 +667,82 @@ mod tests {
         let t1 = Instant::now();
         let mut last_w = 0;
         for i in 0..20 {
-            ov.image.scale = 0.10 + i as f32 * 0.03;
-            let (changed, _, l) = cache.sync(&ov);
+            ov.images[0].scale = 0.10 + i as f32 * 0.03;
+            let (changed, stamps) = cache.sync(&ov);
             assert!(changed);
-            let l = l.expect("in-memory resize");
+            let l = &stamps.first().expect("in-memory resize").1;
             assert!(l.w >= last_w);
             last_w = l.w;
         }
         assert!(t1.elapsed() < ms(250), "20 in-memory resizes took {:?}", t1.elapsed());
 
         // Verify live NV12 blend respects opacity cleanly.
-        let (_, _, l) = cache.sync(&ov);
-        let l = l.unwrap();
+        let (_, stamps) = cache.sync(&ov);
         let mut nv12 = vec![16u8; SIZE];
         nv12[W * H..].fill(128);
-        l.blend_nv12(&mut nv12, 0.95, 0.05, 0.5);
+        let at = studio::Place { x: 0.95, y: 0.05, opacity: 0.5, ..Default::default() };
+        stamps[0].1.blend_nv12(&mut nv12, &at);
         assert_eq!(nv12[0], 16);
         assert!(nv12[..W * 250].iter().any(|&v| v > 80 && v < 180));
+    }
+
+    #[test]
+    fn mirrors_what_is_blended() {
+        // Four plain quarters: red, green / blue, white.
+        let (w, h) = (80, 40);
+        let quarter = [[255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [255u8; 4]];
+        let rgba = (0..w * h).flat_map(|i| quarter[i % w * 2 / w + i / w * 2 / h * 2]).collect();
+        let layer = Layer::from_rgba(w, h, rgba).unwrap();
+        let look = |flip_x, flip_y| {
+            let mut nv12 = vec![0u8; SIZE];
+            let at = studio::Place { x: 0., y: 0., flip_x, flip_y, ..Default::default() };
+            layer.blend_nv12(&mut nv12, &at);
+            // The middle of each quarter as Y, U, V.
+            [(20, 10), (60, 10), (20, 30), (60, 30)].map(|(x, y)| {
+                let c = W * H + y / 2 * W + x;
+                (nv12[y * W + x], nv12[c], nv12[c + 1])
+            })
+        };
+        let [r, g, b, white] = look(false, false);
+        assert!(r != g && g != b && b != white && r != b);
+        assert_eq!(look(true, false), [g, r, white, b]);
+        assert_eq!(look(false, true), [b, white, r, g]);
+        assert_eq!(look(true, true), [white, b, g, r]);
+    }
+
+    #[test]
+    fn keeps_several_layers_apart() {
+        let mut ov = studio::Overlay::default();
+        let ids: Vec<u32> = (0..3).map(|_| ov.add_text()).collect();
+        for (i, t) in ov.texts.iter_mut().enumerate() {
+            t.text = "Yazı ".repeat(i + 1);
+        }
+        let mut cache = Cache::default();
+        let (changed, first) = cache.sync(&ov);
+        assert!(changed);
+        assert_eq!(first.iter().map(|s| s.0).collect::<Vec<_>>(), ids);
+        assert!(first[0].1.w < first[1].1.w && first[1].1.w < first[2].1.w);
+
+        // Removing one neither rebuilds nor swaps the others.
+        ov.remove(ids[0]);
+        let (changed, rest) = cache.sync(&ov);
+        assert!(!changed && rest.len() == 2);
+        assert!(rest.iter().zip(&first[1..]).all(|(a, b)| a.0 == b.0 && Arc::ptr_eq(&a.1, &b.1)));
+
+        // Editing one leaves the other as it is, and a hidden one disappears.
+        ov.texts[0].text = "Başka".into();
+        ov.texts[1].at.on = false;
+        let (changed, last) = cache.sync(&ov);
+        assert!(changed && last.len() == 1 && last[0].0 == ids[1]);
+    }
+
+    #[test]
+    fn reads_the_answer_of_the_file_picker() {
+        let wide = |t: &str| t.encode_utf16().collect::<Vec<u16>>();
+        assert!(picked_paths(&wide("\0\0")).is_empty());
+        assert_eq!(picked_paths(&wide("C:\\Resim\\ş.png\0\0\0")), ["C:\\Resim\\ş.png"]);
+        let many = picked_paths(&wide("C:\\Resim\0a.png\0b.jpg\0\0"));
+        assert_eq!(many, ["C:\\Resim\\a.png", "C:\\Resim\\b.jpg"]);
+        assert_eq!(picked_paths(&wide("C:\\\0a.png\0b.jpg\0\0")), ["C:\\a.png", "C:\\b.jpg"]);
     }
 }
